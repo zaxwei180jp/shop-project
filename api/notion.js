@@ -24,6 +24,7 @@ const P = {
   photos: '照片',     // Text（多張網址用 , 分隔）
   date: '更新日期',   // Date
   period: '特價期間', // Date（開始～結束）
+  newDate: '新品日期', // Date（選用，打開新品的日期，14 天後自動失效）
   status: '狀態',     // Select：上架／暫時缺貨／下架（空白＝上架）
   desc: '詳細說明',   // Text（選用）
   weight: '重量',     // Number（選用，單位 kg）
@@ -100,6 +101,7 @@ function simplify(page) {
     sale: twdVal(p[P.sale]),
     photos: displayPhotos(splitUrls(txt(p[P.photos] && p[P.photos].rich_text))),
     date: (p[P.date] && p[P.date].date && p[P.date].date.start) || '',
+    newDate: (p[P.newDate] && p[P.newDate].date && p[P.newDate].date.start || '').slice(0, 10),
     status: (p[P.status] && p[P.status].select && p[P.status].select.name) || '',
     saleStart: (p[P.period] && p[P.period].date && p[P.period].date.start || '').slice(0, 10),
     saleEnd: (p[P.period] && p[P.period].date && p[P.period].date.end || '').slice(0, 10),
@@ -201,6 +203,28 @@ function passOk(input) {
 // 唯讀版：拒絕所有會修改 Notion 或 Cloudinary 的動作
 const READ_ONLY_BLOCKED = ['upload', 'create', 'update', 'archive'];
 
+// ===== 瀏覽次數（Upstash Redis；沒有設定環境變數時自動略過）=====
+function envEnding(re, exclude) {
+  const k = Object.keys(process.env).find(n => re.test(n) && !(exclude && exclude.test(n)) && process.env[n]);
+  return k ? process.env[k] : '';
+}
+const R_URL = () => envEnding(/(KV_REST_API_URL|UPSTASH_REDIS_REST_URL)$/);
+const R_TOKEN = () => envEnding(/(KV_REST_API_TOKEN|UPSTASH_REDIS_REST_TOKEN)$/, /READ_ONLY/);
+async function redis(cmds) {
+  const r = await fetch(R_URL().replace(/\/$/, '') + '/pipeline', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + R_TOKEN(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(cmds)
+  });
+  const j = await r.json();
+  if (!r.ok || !Array.isArray(j)) throw new Error((j && j.error) || '計數資料庫錯誤');
+  return j.map(x => x.result);
+}
+// 日本時間的日期 YYYY-MM-DD
+function jstDate(offsetDays) {
+  return new Date(Date.now() + 9 * 3600e3 - (offsetDays || 0) * 86400e3).toISOString().slice(0, 10);
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') return res.status(405).json({ error: '只接受 POST' });
   if (!process.env.NOTION_TOKEN || !process.env.NOTION_DB_ID) {
@@ -230,8 +254,20 @@ module.exports = async (req, res) => {
         const tg = db.properties[P.tags] && db.properties[P.tags].multi_select;
         // 回傳選用欄位是否存在，前端只送出 Notion 有建立的欄位
         const has = {};
-        ['desc', 'tags', 'weight', 'isNew'].forEach(k => { has[k] = !!db.properties[P[k]]; });
+        ['desc', 'tags', 'weight', 'isNew', 'newDate', 'status'].forEach(k => { has[k] = !!db.properties[P[k]]; });
         return res.json({ categories: sel ? sel.options.map(o => o.name) : [], tagOptions: tg ? tg.options.map(o => o.name) : [], has });
+      }
+
+      case 'view': {
+        if (!R_URL() || !R_TOKEN()) return res.json({ ok: false });
+        const d = jstDate(0);
+        if (b.type === 'site') {
+          await redis([['INCR', 'v:site:total'], ['INCR', 'v:site:d:' + d], ['EXPIRE', 'v:site:d:' + d, 3456000]]);
+        } else if (b.type === 'item' && /^[0-9a-f-]{32,36}$/i.test(String(b.id || ''))) {
+          const id = String(b.id).replace(/-/g, '').toLowerCase();
+          await redis([['HINCRBY', 'v:item:total', id, 1], ['HINCRBY', 'v:item:d:' + d, id, 1], ['EXPIRE', 'v:item:d:' + d, 864000]]);
+        }
+        return res.json({ ok: true });
       }
 
       case 'list': {
